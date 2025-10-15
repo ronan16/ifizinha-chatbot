@@ -65,7 +65,7 @@ app.get("/debug/gemini", async (req, res) => {
     res.json({ ok: true, model: used, text });
   } catch (e) {
     console.log("[DEBUG] GEMINI ERROR:", e);
-    res.status(500).json({ ok:false, error: String(e) });
+    res.status(500).json({ ok: false, error: String(e) });
   }
 });
 
@@ -123,9 +123,10 @@ app.post("/chat", async (req, res) => {
     await logQuery({ q: question, usedDocIds: ans.usedDocs.map(d => d.id), keywords: ans.keywords });
     res.json(ans);
   } catch (e) {
-    dbg("CHAT ERROR:", e);
+    console.log("[DEBUG] CHAT ERROR:", e);
     await logQuery({ q: question, error: e?.message || String(e) });
-    res.status(500).json({ error: "Falha ao gerar resposta.", detail: e?.message || String(e) });
+    // A resposta ao usuário já é tratada em rag.js (fallback seguro).
+    res.status(200).json(await answerFromKB(question));
   }
 });
 

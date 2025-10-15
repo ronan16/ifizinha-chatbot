@@ -2,27 +2,25 @@
 import admin from "firebase-admin";
 import { naiveKeywordsFrom } from "./keywords.js";
 import { GoogleGenerativeAI } from "@google/generative-ai";
-import { SYSTEM_INSTRUCTION } from "./safety.js";
+import { SYSTEM_INSTRUCTION, validateAndStyleOutput } from "./safety.js";
 
 const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY);
-function getModel() {
-  // ordem de tentativas (todas válidas hoje no endpoint v1/v1beta):
-  const ids = ["gemini-2.5-flash"];
-  for (const id of ids) {
-    try { return genAI.getGenerativeModel({ model: id }); } catch {}
+
+const model = genAI.getGenerativeModel({
+  model: "gemini-flash-latest",
+  systemInstruction: SYSTEM_INSTRUCTION,
+  generationConfig: {
+    temperature: 0.2,
+    topP: 0.9,
+    topK: 40,
+    candidateCount: 1,
+    maxOutputTokens: 700,
+    stopSequences: ["</resposta>"] // ajudinha para não divagar
   }
-  // último recurso
-  return genAI.getGenerativeModel({ model: "gemini-2.5-flash" });
-}
+});
 
-const model = getModel();
-
-// Firestore Admin
-if (!admin.apps.length) {
-  admin.initializeApp({
-    credential: admin.credential.applicationDefault()
-  });
-}
+// Firestore
+if (!admin.apps.length) admin.initializeApp({ credential: admin.credential.applicationDefault() });
 const db = admin.firestore();
 const kbCol = db.collection("kb");
 const queriesCol = db.collection("queries");
@@ -30,57 +28,142 @@ const queriesCol = db.collection("queries");
 export async function expandQueryKeywords(question) {
   const local = naiveKeywordsFrom(question, 8);
   try {
-    const prompt = `
-Gere até 8 palavras-chave, separadas por vírgula, derivadas da PERGUNTA. 
-Apenas minúsculas, sem acento, sem inventar termos fora do texto.
+    const ai = genAI.getGenerativeModel({ model: "gemini-flash-latest" });
+    const r = await ai.generateContent(
+      `Liste até 8 palavras-chave do texto abaixo (minúsculas, sem acento), separadas por vírgula. Não invente termos.
 
-PERGUNTA: ${question}
-`;
-    const resp = await model.generateContent(prompt);
-    const text = resp.response.text();
-    const ai = text.split(/[,\n]/).map(s=>s.trim().toLowerCase()).filter(Boolean);
-    return Array.from(new Set([...local, ...ai])).slice(0, 12);
-  } catch {
-    return local;
-  }
+TEXTO:
+${question}`
+    );
+    const aiKw = r.response.text().split(/[,\n]/).map(s => s.trim().toLowerCase()).filter(Boolean);
+    return Array.from(new Set([...local, ...aiKw])).slice(0, 12);
+  } catch { return local; }
 }
 
-export async function searchKBByKeywords(keywords, max = 12) {
-  const terms = (keywords||[]).slice(0,10).map(t=>t.toLowerCase());
+export async function searchKBByKeywords(keywords, max = 20) {
+  const terms = (keywords || []).slice(0, 10).map(t => t.toLowerCase());
   if (!terms.length) return [];
-  // array-contains-any em Firestore
   const snap = await kbCol.where("keywords", "array-contains-any", terms).limit(max).get();
   return snap.docs.map(d => ({ id: d.id, ...d.data() }));
 }
 
+
 export function rankSnippets(question, docs, topN = 6) {
-  const qTerms = naiveKeywordsFrom(question, 10);
+  const qTerms = naiveKeywordsFrom(question, 12);
   const scored = docs.map(d => {
-    const body = (d.body || "").toLowerCase();
+    const body = String(d.body || "").toLowerCase();
+    const title = String(d.title || "").toLowerCase();
+    // score: tf simples + bônus no título + bônus por tags/keywords
     let score = 0;
-    for (const t of qTerms) if (body.includes(t)) score++;
-    if ((d.title||"").toLowerCase().includes(qTerms[0]||"")) score++;
+    for (const t of qTerms) {
+      if (!t) continue;
+      const rx = new RegExp(`\\b${t}\\b`, "i");
+      if (rx.test(body)) score += 2;
+      if (rx.test(title)) score += 1;
+      if ((d.keywords || []).includes(t)) score += 1;
+      if ((d.tags || []).some(tag => tag.toLowerCase().includes(t))) score += 0.5;
+    }
     return { ...d, _score: score };
   });
-  return scored.sort((a,b)=>b._score-a._score).slice(0, topN);
+  return scored.sort((a, b) => b._score - a._score).slice(0, topN);
 }
 
+
+// 🧠 Resposta com “citações obrigatórias” e checagem de saída
 export async function answerFromKB(question) {
   const kw = await expandQueryKeywords(question);
   const docs = await searchKBByKeywords(kw, 20);
   const top = rankSnippets(question, docs, 6);
 
-  const snippets = top.map((d,i)=>`#${i+1} — ${d.title}\n${(d.body||"").slice(0,2000)}`).join("\n\n---\n");
-  const prompt = `PERGUNTA: ${question}\n\nSNIPPETS:\n${snippets || "(vazio)"}`;
+  // Monta SNIPPETS delimitados com IDs para citação [#N]
+  const hadSnippets = top.length > 0;
 
-  const resp = await model.generateContent(prompt);
-  return {
-    text: resp.response.text(),
-    keywords: kw,
-    usedDocs: top.map(d => ({ id:d.id, title:d.title, source:d.source||null }))
-  };
+  // Quebra cada doc em parágrafos, prioriza os que têm termos da pergunta
+  function bestParagraphs(doc, qTerms, maxChars = 1200) {
+    const paras = String(doc.body || "").split(/\n{2,}|\r?\n-\s|\r?\n•\s/).map(p => p.trim()).filter(Boolean);
+    // score por parágrafo
+    const scored = paras.map(p => {
+      const lp = p.toLowerCase();
+      let s = 0;
+      for (const t of qTerms) {
+        if (!t) continue;
+        const rx = new RegExp(`\\b${t}\\b`, "i");
+        if (rx.test(lp)) s += 1;
+      }
+      return { p, s };
+    }).sort((a, b) => b.s - a.s);
+
+    // concatena os melhores até maxChars
+    let out = "";
+    for (const { p } of scored) {
+      if ((out + "\n\n" + p).length > maxChars) break;
+      out += (out ? "\n\n" : "") + p;
+    }
+    // fallback: usa início do texto se nenhum parágrafo pontuou
+    if (!out) out = String(doc.body || "").slice(0, maxChars);
+    return out;
+  }
+
+  const qTerms = naiveKeywordsFrom(question, 12);
+  const snippets = hadSnippets
+    ? top.map((d, i) => {
+      const chunk = bestParagraphs(d, qTerms, 1400);
+      return `[SNIPPET ${i + 1}]
+Título: ${d.title}
+Texto:
+${chunk}
+[END SNIPPET ${i + 1}]`;
+    }).join("\n\n")
+    : "(vazio)";
+
+
+  const prompt = `
+Você receberá uma PERGUNTA e SNIPPETS numerados.
+
+REGRAS:
+- Há SNIPPETS relevantes? Então RESPONDA OBRIGATORIAMENTE usando SOMENTE eles.
+- Use linguagem IFizinha (conversacional, jovem, emojis moderados).
+- Estruture em tópicos curtos ou passos práticos.
+- Marque citações no formato [#N] perto de cada afirmação importante.
+- Se NÃO houver SNIPPETS, diga apenas "RECUSAR".
+
+<pergunta>
+${question}
+</pergunta>
+
+<contexto>
+${snippets}
+</contexto>
+
+Responda entre <resposta> e </resposta>.
+`;
+
+
+  try {
+    const resp = await model.generateContent(prompt);
+    const raw = resp.response.text().replace(/<\/?resposta>/gi, "").trim();
+
+    // Se o modelo disse "RECUSAR" ou não citou [#N], troca pela recusa segura IFizinha
+    const text = /RECUSAR/i.test(raw) ? "" : raw;
+    const finalText = validateAndStyleOutput(text, hadSnippets);
+
+    return {
+      text: finalText,
+      keywords: kw,
+      usedDocs: top.map(d => ({ id: d.id, title: d.title, source: d.source || null }))
+    };
+  } catch (e) {
+    // Fallback 100% seguro (sem LLM)
+    const finalText = validateAndStyleOutput("", hadSnippets);
+    await queriesCol.add({ q: question, error: e?.message || String(e), ts: Date.now() });
+    return {
+      text: finalText,
+      keywords: kw,
+      usedDocs: top.map(d => ({ id: d.id, title: d.title, source: d.source || null }))
+    };
+  }
 }
 
 export async function logQuery(payload) {
-  try { await queriesCol.add({ ...payload, ts: Date.now() }); } catch {}
+  try { await queriesCol.add({ ...payload, ts: Date.now() }); } catch { }
 }
