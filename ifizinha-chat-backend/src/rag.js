@@ -14,8 +14,7 @@ const model = genAI.getGenerativeModel({
     topP: 0.9,
     topK: 40,
     candidateCount: 1,
-    maxOutputTokens: 700,
-    stopSequences: ["</resposta>"] // ajudinha para não divagar
+    maxOutputTokens: 1200
   }
 });
 
@@ -68,6 +67,48 @@ export function rankSnippets(question, docs, topN = 6) {
   return scored.sort((a, b) => b._score - a._score).slice(0, topN);
 }
 
+function synthesizeFromSnippets(topDocs, qTerms) {
+  if (!topDocs?.length) return "";
+
+  // Pega o primeiro snippet (mais relevante) e quebra em frases
+  const text = String(topDocs[0].body || "");
+  const sentences = text
+    .replace(/\s+/g, " ")
+    .split(/(?<=[.!?])\s+/)
+    .map(s => s.trim())
+    .filter(Boolean);
+
+  // prioriza frases que contenham termos da pergunta
+  const scored = sentences.map(s => {
+    const ls = s.toLowerCase();
+    let score = 0;
+    for (const t of (qTerms || [])) {
+      if (!t) continue;
+      if (new RegExp(`\\b${t}\\b`, "i").test(ls)) score += 1;
+    }
+    // frases curtinhas ganham bônus leve (mais objetivas)
+    if (s.length <= 160) score += 0.25;
+    return { s, score };
+  }).sort((a, b) => b.score - a.score);
+
+  // seleciona 4–6 frases melhores, sem repetir muito
+  const picked = [];
+  for (const { s } of scored) {
+    if (picked.join(" ").length > 700) break;
+    if (!picked.includes(s)) picked.push(s);
+    if (picked.length >= 6) break;
+  }
+  if (!picked.length) picked.push(sentences[0] || "");
+
+  // formata em resposta amigável com [#1]
+  return [
+    "Resumo direto:",
+    ...picked.slice(0, 2).map(p => `• ${p} [#1]`),
+    "",
+    "Passo a passo:",
+    ...picked.slice(2).map((p, i) => `${i + 1}. ${p} [#1]`)
+  ].join("\n");
+}
 
 // 🧠 Resposta com “citações obrigatórias” e checagem de saída
 export async function answerFromKB(question) {
@@ -121,10 +162,14 @@ ${chunk}
 Você receberá uma PERGUNTA e SNIPPETS numerados.
 
 REGRAS:
-- Há SNIPPETS relevantes? Então RESPONDA OBRIGATORIAMENTE usando SOMENTE eles.
-- Use linguagem IFizinha (conversacional, jovem, emojis moderados).
-- Estruture em tópicos curtos ou passos práticos.
-- Marque citações no formato [#N] perto de cada afirmação importante.
+- Há SNIPPETS relevantes? Então RESPONDA usando SOMENTE eles.
+- Produza no mínimo ~120 palavras e no máximo ~220 palavras.
+- Linguagem IFizinha (conversacional, jovem, emojis moderados).
+- Estruture assim:
+  1) **Resumo direto** (2–3 frases) [#N]
+  2) **Passo a passo** (3–6 passos) [#N]
+  3) **Observações importantes** (se houver) [#N]
+- Marque citações [#N] junto de cada afirmação importante.
 - Se NÃO houver SNIPPETS, diga apenas "RECUSAR".
 
 <pergunta>
@@ -139,13 +184,21 @@ Responda entre <resposta> e </resposta>.
 `;
 
 
+
   try {
     const resp = await model.generateContent(prompt);
-    const raw = resp.response.text().replace(/<\/?resposta>/gi, "").trim();
+    let raw = resp.response.text().replace(/<\/?resposta>/gi, "").trim();
 
-    // Se o modelo disse "RECUSAR" ou não citou [#N], troca pela recusa segura IFizinha
+    // Se vier curta demais (< 80 chars), sintetiza localmente
+    if (!raw || raw.length < 80) {
+      const qTerms = naiveKeywordsFrom(question, 12);
+      raw = synthesizeFromSnippets(top, qTerms);
+    }
+
+    // Se o modelo disser "RECUSAR", zera para cair na validação
     const text = /RECUSAR/i.test(raw) ? "" : raw;
     const finalText = validateAndStyleOutput(text, hadSnippets);
+
 
     return {
       text: finalText,
