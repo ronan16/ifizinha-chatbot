@@ -1,0 +1,9 @@
+{
+  "name": "IFizinha Chat",
+  "short_name": "IFizinha",
+  "start_url": ".",
+  "display": "standalone",
+  "background_color": "#0f0f12",
+  "theme_color": "#6F42C1",
+  "icons": []
+}
